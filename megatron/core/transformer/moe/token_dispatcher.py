@@ -1761,6 +1761,7 @@ class _DeepepV2Manager(_DeepepManager):
             num_max_tokens_per_rank=self.num_max_tokens_per_rank,
             hidden=hidden_states.shape[1],
             num_topk=self.token_indices.shape[1],
+            deterministic=self.config.moe_deepep_deterministic,
         )
         return self.buffer
 

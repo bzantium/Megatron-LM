@@ -1257,6 +1257,13 @@ class TransformerConfig(ModelParallelConfig):
     Unifies the deprecated per-backend moe_{deepep,hybridep}_num_sms knobs (routed in
     __post_init__)."""
 
+    moe_deepep_deterministic: bool = True
+    """Whether the deepepv2 backend's DeepEP v2 buffer sorts the rows each dispatch receives into
+    a fixed order (ElasticBuffer's `deterministic`). Without it the rows of a dispatch arrive in
+    the order the transfers finish, and sums over them can differ in rounding from run to run.
+    deterministic_mode requires it on a MoE model that builds that buffer; on any other model
+    False is ignored with a warning."""
+
     moe_deepep_num_sms: Optional[int] = None
     """DEPRECATED: use moe_flex_dispatcher_num_sms. Number of SMs to use for DeepEP (historical
     default 20). If set, routed to moe_flex_dispatcher_num_sms in __post_init__."""
@@ -2179,6 +2186,27 @@ class TransformerConfig(ModelParallelConfig):
                 "weights tensor. KPool selection bypasses the cuDNN top-k path; use KPool or "
                 "dsa_kernel_backend='tilelang'/'none'."
             )
+
+        if not self.moe_deepep_deterministic:
+            # Only the DeepEP v2 buffer of the flex dispatcher's deepepv2 backend reads the field;
+            # a megakernel backend replaces the dispatcher.
+            builds_deepepv2_buffer = (
+                self.num_moe_experts is not None
+                and self.moe_megakernel_backend is None
+                and self.moe_token_dispatcher_type == "flex"
+                and self.moe_flex_dispatcher_backend == "deepepv2"
+            )
+            if not builds_deepepv2_buffer:
+                warn_single_rank(
+                    "moe_deepep_deterministic=False is ignored: only the DeepEP v2 buffer of the "
+                    "flex dispatcher's deepepv2 backend reads it, and this model builds none"
+                )
+            elif self.deterministic_mode:
+                raise ValueError(
+                    "deterministic_mode=True requires moe_deepep_deterministic=True: the DeepEP v2 "
+                    "buffer otherwise receives the rows of a dispatch in the order the transfers "
+                    "finish."
+                )
 
         if is_gated_delta_net_variant(self.experimental_attention_variant):
             if self.deterministic_mode and self.gdn_kernel_backend != "torch":

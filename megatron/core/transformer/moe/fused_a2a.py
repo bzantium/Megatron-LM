@@ -86,9 +86,14 @@ def get_buffer(group: torch.distributed.ProcessGroup, hidden_bytes: int):
 
 
 def get_elastic_buffer(
-    group: torch.distributed.ProcessGroup, num_max_tokens_per_rank: int, hidden: int, num_topk: int
+    group: torch.distributed.ProcessGroup,
+    num_max_tokens_per_rank: int,
+    hidden: int,
+    num_topk: int,
+    deterministic: bool = True,
 ):
-    """Get or create a DeepEP v2 elastic buffer for all-to-all communication."""
+    """Get or create a DeepEP v2 elastic buffer for all-to-all communication. `deterministic` is the
+    buffer's ElasticBuffer.deterministic (TransformerConfig.moe_deepep_deterministic)."""
     global _elastic_buffer
 
     if _elastic_buffer is None or _elastic_buffer.group != group:
@@ -116,6 +121,16 @@ def get_elastic_buffer(
             f"{num_max_tokens_per_rank} tokens in {num_bytes} bytes. Build the buffer once for the "
             "most tokens any call of the run has"
         )
+    if (
+        _elastic_buffer is not None
+        and _elastic_buffer.group == group
+        and _elastic_buffer.deterministic != deterministic
+    ):
+        raise ValueError(
+            "The DeepEP v2 buffer of this group was built with "
+            f"deterministic={_elastic_buffer.deterministic}; "
+            f"a call asks for deterministic={deterministic}"
+        )
     if _elastic_buffer is None or _elastic_buffer.group != group:
         _elastic_buffer = ElasticBuffer(
             group,
@@ -123,7 +138,7 @@ def get_elastic_buffer(
             num_max_tokens_per_rank=num_max_tokens_per_rank,
             hidden=hidden,
             num_topk=num_topk,
-            deterministic=True,
+            deterministic=deterministic,
         )
     return _elastic_buffer
 

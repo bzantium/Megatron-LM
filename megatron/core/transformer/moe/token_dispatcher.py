@@ -1650,7 +1650,8 @@ class _DeepepManager(_DispatchManager):
         return routing_map, tokens_per_expert
 
     def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if is_experimental_enabled() and self.permute_fusion:
+        # The unfused conversion's boolean indexing and repeat_interleave wait for the GPU.
+        if self.permute_fusion:
             self.dispatched_routing_map, self.dispatched_probs = fused_indices_to_multihot(
                 self.dispatched_indices, self.dispatched_probs, self.num_local_experts
             )
@@ -1665,6 +1666,16 @@ class _DeepepManager(_DispatchManager):
 
         self.hidden_shape_before_permute = hidden_states.shape
         assert self.dispatched_probs.dtype == torch.float32, "DeepEP only supports float32 probs"
+        align_size = get_align_size_for_quantization(self.config)
+        # DeepEP counts the received tokens on the host. When _pad_routing_map has already rounded
+        # every count up to align_size, the permutation pads nothing, and its padding path would
+        # wait for the GPU only to find that out.
+        if (
+            align_size > 0
+            and self.tokens_per_expert.device.type == "cpu"
+            and bool((self.tokens_per_expert % align_size == 0).all())
+        ):
+            align_size = 0
         (
             hidden_states,
             permuted_probs,
@@ -1678,7 +1689,7 @@ class _DeepepManager(_DispatchManager):
             num_out_tokens=self.tokens_per_expert.sum().item(),
             fused=self.permute_fusion,
             tokens_per_expert=self.tokens_per_expert,
-            align_size=get_align_size_for_quantization(self.config),
+            align_size=align_size,
         )
         if self.router_dtype == "fp64":
             permuted_probs = permuted_probs.to(torch.float64)

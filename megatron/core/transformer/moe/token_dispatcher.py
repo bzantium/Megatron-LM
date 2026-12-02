@@ -1732,6 +1732,9 @@ class _DeepepV2Manager(_DeepepManager):
         self.token_probs: Optional[torch.Tensor] = None
         self.handle = None
         self.buffer = None
+        # The most tokens any rank of the group dispatches in the coming calls, the same on every
+        # rank. The model sets it before the calls; DeepEP v2 lays out its buffer from it.
+        self.num_max_tokens_per_rank: Optional[int] = None
 
         if deepepv2_dispatch is None:
             raise ImportError(
@@ -1743,9 +1746,19 @@ class _DeepepV2Manager(_DeepepManager):
             )
 
     def _get_buffer(self, hidden_states: torch.Tensor):
+        if self.num_max_tokens_per_rank is None:
+            raise ValueError(
+                "Set _DeepepV2Manager.num_max_tokens_per_rank, the most tokens any rank of the "
+                "group dispatches in the coming calls, before a DeepEP v2 dispatch"
+            )
+        if hidden_states.shape[0] > self.num_max_tokens_per_rank:
+            raise ValueError(
+                f"DeepEP v2 dispatch of {hidden_states.shape[0]} tokens on a rank; "
+                f"num_max_tokens_per_rank is {self.num_max_tokens_per_rank}"
+            )
         self.buffer = get_elastic_buffer(
             self.group,
-            num_max_tokens_per_rank=hidden_states.shape[0],
+            num_max_tokens_per_rank=self.num_max_tokens_per_rank,
             hidden=hidden_states.shape[1],
             num_topk=self.token_indices.shape[1],
         )
@@ -1772,7 +1785,7 @@ class _DeepepV2Manager(_DeepepManager):
                 self.token_indices,
                 self.token_probs,
                 self.num_experts,
-                num_max_tokens_per_rank=hidden_states.shape[0],
+                num_max_tokens_per_rank=self.num_max_tokens_per_rank,
                 expert_alignment=1,
                 num_sms=self.num_sms,
                 async_finish=async_finish,

@@ -101,11 +101,22 @@ def get_elastic_buffer(
     )
 
     if (
-        _elastic_buffer is None
-        or _elastic_buffer.group != group
-        or _elastic_buffer.num_bytes < num_bytes
-        or _elastic_buffer.num_max_tokens_per_rank < num_max_tokens_per_rank
+        _elastic_buffer is not None
+        and _elastic_buffer.group == group
+        and (
+            _elastic_buffer.num_bytes < num_bytes
+            or _elastic_buffer.num_max_tokens_per_rank < num_max_tokens_per_rank
+        )
     ):
+        # A larger buffer would be allocated outside PyTorch's allocator while the callers still
+        # hold the old one.
+        raise ValueError(
+            f"The DeepEP v2 buffer of this group holds {_elastic_buffer.num_max_tokens_per_rank} "
+            f"tokens per rank in {_elastic_buffer.num_bytes} bytes; a call needs "
+            f"{num_max_tokens_per_rank} tokens in {num_bytes} bytes. Build the buffer once for the "
+            "most tokens any call of the run has"
+        )
+    if _elastic_buffer is None or _elastic_buffer.group != group:
         _elastic_buffer = ElasticBuffer(
             group,
             num_bytes=num_bytes,

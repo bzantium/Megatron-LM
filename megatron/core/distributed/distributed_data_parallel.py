@@ -27,6 +27,20 @@ from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers
 logger = logging.getLogger(__name__)
 
 
+def _grad_reduced_by_ddp(param: torch.nn.Parameter) -> bool:
+    """Whether DDP holds the gradient of ``param`` in its buffers and reduces it.
+
+    A parameter marked ``reduce_grad_in_ddp = False`` has no replica on another data-parallel
+    rank, such as rows of a table that only this rank holds. DDP leaves it out of its buffers: its
+    gradient is the plain ``param.grad`` its module accumulates, which DDP scales as it scales the
+    reduced gradients, and ``broadcast_params`` does not overwrite it. Its gradient differs on every
+    data-parallel rank, so the optimizer that steps it must count it over the data-parallel group;
+    the distributed optimizers, which step only what the buffers hold, and
+    ``get_megatron_optimizer`` reject it.
+    """
+    return param.requires_grad and getattr(param, "reduce_grad_in_ddp", True)
+
+
 class _BucketParamReadyCallback:
     """Publishes one bucket group's parameters on demand.
 
@@ -213,7 +227,7 @@ class DistributedDataParallel(_BaseDataParallel):
         self.params_with_grad = []
         all_params = []
         for name, param in self.module.named_parameters():
-            if not param.requires_grad:
+            if not _grad_reduced_by_ddp(param):
                 continue
 
             # Track params with grad to enable direct setting
@@ -223,6 +237,33 @@ class DistributedDataParallel(_BaseDataParallel):
             param.grad_added_to_main_grad = False
             param_to_name[param] = name
             all_params.append(param)
+
+        # Parameters whose gradient no other data-parallel rank holds stay out of the buffers.
+        self.params_outside_buffers = [
+            param
+            for param in self.module.parameters()
+            if param.requires_grad and not _grad_reduced_by_ddp(param)
+        ]
+        if self.params_outside_buffers and (
+            self.ddp_config.use_distributed_optimizer or full_param_layout is not None
+        ):
+            raise ValueError(
+                "A parameter marked reduce_grad_in_ddp = False has no gradient buffer, and the "
+                "distributed and layer-wise optimizers step only what the buffers hold; step it "
+                "with a non-distributed optimizer"
+            )
+        if self.params_outside_buffers and ProcessGroupCollection.is_gtp_remat_active(
+            process_group_dict
+        ):
+            raise ValueError(
+                "A parameter marked reduce_grad_in_ddp = False has no replica, and GTP weight "
+                "remat all-reduces every gradient it does not shard over its group"
+            )
+        if self.params_outside_buffers and self.dp_cp_group.size() != self.dp_group.size():
+            raise ValueError(
+                "A parameter marked reduce_grad_in_ddp = False is split over the data-parallel "
+                "ranks, and DDP would leave out its reduction over the context-parallel ranks"
+            )
 
         # Group parameters by (param_dtype, grad_dtype, is_expert_parallel).
         buffer_groups = group_params_for_buffers(all_params, self.ddp_config.grad_reduce_in_fp32)
@@ -324,6 +365,12 @@ class DistributedDataParallel(_BaseDataParallel):
                 expert_gradient_scaling_factor = (
                     1.0 / data_parallel_world_size
                 ) * expert_gtp_correction
+
+        # A gradient outside the buffers already sums the contributions of every data-parallel
+        # rank, so it takes the factor that the reduction gives a buffered sum.
+        self.outside_buffers_scaling_factor = (
+            1.0 if config.calculate_per_token_loss else 1.0 / self.dp_cp_group.size()
+        )
 
         # Allocate buffers for each group.
         self.buffers = []
@@ -499,7 +546,7 @@ class DistributedDataParallel(_BaseDataParallel):
         # don't go out of scope.
         self.grad_accs = []
         for param in self.module.parameters():
-            if param.requires_grad:
+            if _grad_reduced_by_ddp(param):
                 # When delay_wgrad_compute is True and the param is marked with
                 # skip_backward_post_hook, register the backward post hook for its module
                 # instead of the param so that the wgrad accumulation and reduce will be performed
@@ -739,6 +786,10 @@ class DistributedDataParallel(_BaseDataParallel):
         """
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
+        if self.outside_buffers_scaling_factor != 1.0:
+            for param in self.params_outside_buffers:
+                if param.grad is not None:
+                    param.grad.mul_(self.outside_buffers_scaling_factor)
 
     def free_overlap_buffers(self):
         """Free overlap param-gather GPU buffers across all bucket groups."""
@@ -749,6 +800,9 @@ class DistributedDataParallel(_BaseDataParallel):
         """Scale all gradients inside the buffers by `scaling_factor`."""
         for buffer in self.buffers + self.expert_parallel_buffers:
             buffer.scale_gradients(scaling_factor)
+        for param in self.params_outside_buffers:
+            if param.grad is not None:
+                param.grad.mul_(scaling_factor)
 
     def zero_grad_buffer(self):
         """
@@ -765,12 +819,16 @@ class DistributedDataParallel(_BaseDataParallel):
             buffer.reset()
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.reset()
+        for param in self.params_outside_buffers:
+            param.grad = None
 
     def broadcast_params(self):
         """
         Syncs parameters across all DP ranks.
         """
         for param in self.module.parameters():
+            if not getattr(param, "reduce_grad_in_ddp", True):
+                continue
             is_expert_parallel = not getattr(param, 'allreduce', True)
 
             if is_expert_parallel:

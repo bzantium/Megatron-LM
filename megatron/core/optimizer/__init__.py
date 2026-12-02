@@ -1251,6 +1251,19 @@ def get_megatron_optimizer(
         Instance of MegatronOptimizer.
     """
 
+    rank_local = [
+        param
+        for model_chunk in model_chunks
+        for param in model_chunk.parameters()
+        if param.requires_grad and not getattr(param, "reduce_grad_in_ddp", True)
+    ]
+    if rank_local:
+        raise ValueError(
+            f"{len(rank_local)} parameters are marked reduce_grad_in_ddp = False: their gradients "
+            "differ on every data-parallel rank, and these optimizers take the gradient norm over "
+            "the model-parallel group alone, and the distributed ones step only what DDP buffers "
+            "hold; step them with an optimizer of their own"
+        )
     config.validate()
 
     # A MimoModel routes to the heterogeneous per-module optimizer builder.

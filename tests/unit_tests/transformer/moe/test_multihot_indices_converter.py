@@ -6,7 +6,6 @@ import random
 import pytest
 import torch
 
-from megatron.core import config
 from megatron.core.fusions.fused_indices_converter import fused_indices_to_multihot
 from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
 from tests.unit_tests.transformer.moe.megakernel_test_utils import drop_padding_routes
@@ -36,17 +35,6 @@ class PytorchIndicesToMultihot:
 
 class TestIndicesToMultihot:
 
-    def setup_method(self, method):
-        # enable experimental feature
-        if config.ENABLE_EXPERIMENTAL is False:
-            config.ENABLE_EXPERIMENTAL = True
-
-    def teardown_method(self, method):
-        # disable experimental feature
-        if config.ENABLE_EXPERIMENTAL is True:
-            config.ENABLE_EXPERIMENTAL = False
-
-    @pytest.mark.experimental
     @pytest.mark.parametrize("num_of_token", [3, 5, 8, 128, 512])
     @pytest.mark.parametrize("topk", [2, 4, 6, 7, 8])
     @pytest.mark.parametrize("num_of_local_experts", [4, 7, 8, 12, 20, 30, 31, 32])

@@ -297,7 +297,8 @@ def test_fused_pad_routing_map_replays_and_matches_torch(
 # --- indices <-> multihot ----------------------------------------------------------------
 
 
-def test_fused_indices_to_multihot_replays_fwd_bwd(experimental_enabled):
+def test_fused_indices_to_multihot_replays_fwd_bwd():
+    # The DeepEP managers call it under moe_permute_fusion without the experimental flag.
     seeded()
     num_tokens, topk, num_local_experts = 16384, 8, 32
     # Unique experts per row, a random subset of slots masked with -1.

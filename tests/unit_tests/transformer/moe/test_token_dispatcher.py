@@ -20,6 +20,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_spec,
 )
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.transformer.moe import moe_utils
 from megatron.core.transformer.moe.fused_a2a import (
     HAVE_HYBRIDEP_DENSE_ROUTING,
     HYBRIDEP_TOKEN_ALIGNMENT,
@@ -124,6 +125,54 @@ def test_pad_routing_map_does_not_modify_input():
     assert torch.equal(routing_map, original)
     assert routing_map._version == original_version
     assert torch.equal(padded.sum(dim=0), torch.tensor([2, 2]))
+
+
+@pytest.mark.parametrize(
+    ("tokens_per_expert", "align_size", "expected_call"),
+    [
+        pytest.param(torch.tensor([16, 32, 0, 16]), 16, ("permute", 64), id="aligned-on-host"),
+        pytest.param(torch.tensor([16, 30, 2, 16]), 16, ("permute_and_pad",), id="misaligned"),
+        pytest.param(
+            torch.tensor([16, 32, 0, 16], device="meta"), 16, ("permute_and_pad",), id="on-device"
+        ),
+        pytest.param(torch.tensor([16, 30, 2, 16]), 0, ("permute", None), id="no-alignment"),
+    ],
+)
+def test_fused_permute_with_probs_pads_only_where_needed(
+    monkeypatch, tokens_per_expert, align_size, expected_call
+):
+    """The fused permutation with probabilities takes Transformer Engine's padding path only when
+    a count may need padding. That path waits for the GPU to read the counts; counts on the host
+    that are already aligned, as router padding makes them, keep the permutation without it,
+    sized from the counts."""
+    calls = []
+
+    def permute_and_pad(tokens, probs, routing_map, counts, align):
+        calls.append(("permute_and_pad",))
+        return tokens, probs, routing_map, None, counts
+
+    def permute_with_probs(tokens, probs, routing_map, num_out_tokens):
+        calls.append(("permute", num_out_tokens))
+        return tokens, probs, routing_map
+
+    monkeypatch.setattr(moe_utils, "HAVE_TE", True)
+    monkeypatch.setattr(moe_utils, "fused_permute_and_pad_with_probs", permute_and_pad)
+    monkeypatch.setattr(moe_utils, "fused_permute_with_probs", permute_with_probs)
+    tokens = torch.randn(64, 8)
+    routing_map = torch.zeros(64, 4, dtype=torch.bool)
+    probs = torch.zeros(64, 4)
+
+    *_, returned_tokens_per_expert = moe_utils.permute(
+        tokens,
+        routing_map,
+        probs=probs,
+        fused=True,
+        tokens_per_expert=tokens_per_expert,
+        align_size=align_size,
+    )
+
+    assert calls == [expected_call]
+    assert returned_tokens_per_expert is tokens_per_expert
 
 
 def token_permutation(token_dispatcher, hidden_states, probs, indices):
@@ -1410,6 +1459,47 @@ class TestFlexDispatcher:
         container.dispatcher_dropless_test()
         # reset experimental flag to False
         config.ENABLE_EXPERIMENTAL = False
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.internal
+    @pytest.mark.timeout(120)
+    @pytest.mark.parametrize("moe_flex_dispatcher_backend", ["deepep", "deepepv2"])
+    def test_router_padding_for_fp8_forward_backward(
+        self, monkeypatch, moe_flex_dispatcher_backend
+    ):
+        """Router padding rounds DeepEP's host-side counts up to the alignment, so the fused
+        permutation runs without its padding path on any rank; results and gradients match those
+        of the layer without router padding."""
+        if moe_flex_dispatcher_backend == "deepep" and not is_deep_ep_available():
+            pytest.skip("Deep EP is not available")
+        if moe_flex_dispatcher_backend == "deepepv2" and not is_deep_ep_v2_available():
+            pytest.skip("Deep EP v2 is not available")
+        if moe_utils.fused_permute_and_pad_with_probs is None:
+            pytest.skip("The fused permutation's padding path needs TE 2.12.0")
+        container = MoEModelTestContainer(
+            tp_size=1,
+            ep_size=8,
+            pp_size=1,
+            num_moe_experts=32,
+            moe_router_topk=4,
+            moe_router_load_balancing_type="aux_loss",
+            moe_token_dispatcher_type="flex",
+            moe_permute_fusion=True,
+            hidden_size=1024,
+            moe_flex_dispatcher_backend=moe_flex_dispatcher_backend,
+            test_dtype=torch.bfloat16,
+        )
+        padding_path = moe_utils.fused_permute_and_pad_with_probs
+        padded = torch.zeros(1, dtype=torch.int64, device="cuda")
+
+        def counting_padding_path(*args, **kwargs):
+            padded.add_(1)
+            return padding_path(*args, **kwargs)
+
+        monkeypatch.setattr(moe_utils, "fused_permute_and_pad_with_probs", counting_padding_path)
+        container.dispatcher_router_padding_for_fp8_test()
+        torch.distributed.all_reduce(padded)
+        assert padded.item() == 0, "aligned host-side counts took the permutation's padding path"
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.skipif(

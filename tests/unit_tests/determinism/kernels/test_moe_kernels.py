@@ -49,6 +49,8 @@ from megatron.core.transformer.moe.ops.virtual_expert_triton import VirtualExper
 from megatron.core.transformer.moe.router import InferenceTopKRouter, TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
 from megatron.core.transformer.moe.token_dispatcher import (
+    _DeepepManager,
+    _DeepepV2Manager,
     _NCCLEPManager,
     _VirtualExpertHybridEPManager,
 )
@@ -68,6 +70,7 @@ from tests.unit_tests.determinism.kernels.harness import (
     run_once,
     seeded,
 )
+from tests.unit_tests.determinism.utils import get_cycles_per_ms
 from tests.unit_tests.test_utilities import Utils, te_reads_legacy_grouped_env
 from tests.unit_tests.transformer.moe.megakernel_test_utils import drop_padding_routes
 
@@ -75,6 +78,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 
 HAVE_TE = moe_utils.HAVE_TE
 HAVE_TE_PERMUTE = HAVE_TE and moe_utils.fused_permute is not None
+HAVE_TE_PERMUTE_AND_PAD = HAVE_TE and moe_utils.fused_permute_and_pad_with_probs is not None
 HAVE_TE_ROUTER = HAVE_TE and is_te_min_version("2.7.0")
 HAVE_TE_DETERMINISTIC_AUX_LOSS = moe_utils.te_supports_deterministic_moe_aux_loss()
 from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_DEEP_EP_V2
@@ -679,6 +683,154 @@ def test_sort_chunks_by_idxs_replays(fused, with_probs):
         return (out, out_probs) if with_probs else out
 
     assert_replays_bit_exact(fn, (x, probs), replays=3, what=f"sort_chunks_by_idxs[fused={fused}]")
+
+
+# --- DeepEP local permutation ---------------------------------------------------------------
+
+DEEPEP_LOCAL_EXPERTS = 8
+
+
+def _returns_before_queued_gpu_work_ends(fn):
+    """Whether ``fn`` returns while GPU work queued before it still runs, that is, without waiting
+    for the GPU anywhere, in PyTorch or inside a library. ``fn`` must be warm: its host-side work
+    has the 2 s of GPU sleep queued before it to finish in."""
+    torch.cuda.synchronize()
+    torch.cuda._sleep(int(2000 * get_cycles_per_ms()))
+    queued = torch.cuda.Event()
+    queued.record()
+    fn()
+    returned_early = not queued.query()
+    torch.cuda.synchronize()
+    return returned_early
+
+
+def _deepep_received(num_tokens=NUM_TOKENS, num_experts=NUM_EXPERTS, topk=TOPK):
+    """What a DeepEP dispatch hands the manager of the rank holding the first
+    ``DEEPEP_LOCAL_EXPERTS`` experts: each received token's top-k routes, -1 for the experts of
+    other ranks, their fp32 probabilities, and the received tokens per local expert on the host."""
+    routes = torch.rand(num_tokens, num_experts).topk(topk, dim=-1).indices
+    indices = routes.masked_fill(routes >= DEEPEP_LOCAL_EXPERTS, -1)
+    probs = torch.rand(num_tokens, topk).masked_fill(indices < 0, 0.0)
+    counts = torch.bincount(indices[indices >= 0], minlength=DEEPEP_LOCAL_EXPERTS)
+    return indices.cuda(), probs.cuda(), counts
+
+
+def _deepep_manager(manager_cls, config, indices, probs, counts):
+    """A DeepEP manager holding the state its dispatch leaves, without DeepEP."""
+    manager = object.__new__(manager_cls)
+    manager.config = config
+    manager.num_local_experts = DEEPEP_LOCAL_EXPERTS
+    manager.permute_fusion = config.moe_permute_fusion
+    manager.router_dtype = config.moe_router_dtype
+    manager.dispatched_indices = indices
+    manager.dispatched_probs = probs
+    manager.tokens_per_expert = counts.clone()
+    return manager
+
+
+def _deepep_manager_roundtrip(manager_cls, config, indices, counts):
+    def fn(hidden, probs):
+        manager = _deepep_manager(manager_cls, config, indices, probs, counts)
+        permuted, permuted_probs = manager.get_permuted_hidden_states_by_experts(hidden)
+        expert_output = permuted * permuted_probs.unsqueeze(-1).to(permuted.dtype)
+        restored = manager.get_restored_hidden_states_by_experts(expert_output)
+        return permuted, permuted_probs, restored
+
+    return fn
+
+
+def _padding_path_roundtrip(manager_cls, config, indices, counts):
+    """The manager's permutation as it was before: the unfused route conversion, and Transformer
+    Engine's padding path whenever there is an alignment, whatever the counts."""
+
+    def fn(hidden, probs):
+        manager = _deepep_manager(manager_cls, config, indices, probs, counts)
+        routing_map, multihot_probs = manager._indices_to_multihot(indices, probs)
+        tokens_per_expert = counts
+        if config.moe_router_padding_for_quantization:
+            routing_map, tokens_per_expert = manager._pad_routing_map(routing_map, counts)
+        align_size = moe_utils.get_align_size_for_quantization(config)
+        if align_size > 0:
+            permuted, permuted_probs, row_id_map, pad_offsets, _ = (
+                moe_utils.fused_permute_and_pad_with_probs(
+                    hidden, multihot_probs, routing_map, tokens_per_expert, align_size
+                )
+            )
+        else:
+            permuted, permuted_probs, row_id_map = moe_utils.fused_permute_with_probs(
+                hidden, multihot_probs, routing_map, num_out_tokens=int(tokens_per_expert.sum())
+            )
+            pad_offsets = None
+        expert_output = permuted * permuted_probs.unsqueeze(-1).to(permuted.dtype)
+        restored = moe_utils.unpermute(
+            expert_output,
+            row_id_map,
+            restore_shape=hidden.shape,
+            routing_map=routing_map,
+            fused=True,
+            pad_offsets=pad_offsets,
+        )
+        return permuted, permuted_probs, restored
+
+    return fn
+
+
+@pytest.mark.skipif(
+    not HAVE_TE_PERMUTE_AND_PAD, reason="the padding path needs TE's fused permute-and-pad"
+)
+@pytest.mark.parametrize("manager_cls", [_DeepepManager, _DeepepV2Manager])
+@pytest.mark.parametrize(
+    ("fp8", "router_padding"),
+    [(None, False), ("hybrid", True), ("hybrid", False)],
+    ids=["unquantized", "router-padded", "misaligned"],
+)
+def test_deepep_permute_replays_and_matches_padding_path(manager_cls, fp8, router_padding):
+    """The DeepEP managers' local permutation under ``moe_permute_fusion`` replays bit-exactly
+    and gives the outputs and gradients of the unfused route conversion and the padding path.
+    With no alignment, or with every host-side count already aligned by router padding, it does
+    not wait for the GPU."""
+    seeded()
+    config = _moe_config(
+        moe_token_dispatcher_type="flex",
+        moe_permute_fusion=True,
+        moe_router_padding_for_quantization=router_padding,
+        fp8=fp8,
+    )
+    indices, probs, counts = _deepep_received()
+    align_size = moe_utils.get_align_size_for_quantization(config)
+    misaligned = align_size > 0 and not router_padding
+    assert not misaligned or bool((counts % align_size != 0).any())
+    hidden = torch.randn(
+        NUM_TOKENS, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    probs.requires_grad_(True)
+    what = f"{manager_cls.__name__} permute[fp8={fp8}, router_padding={router_padding}]"
+
+    out, grads = assert_replays_bit_exact(
+        _deepep_manager_roundtrip(manager_cls, config, indices, counts),
+        (hidden, probs),
+        replays=3,
+        contention=True,
+        what=what,
+    )
+    ref_out, ref_grads = run_once(
+        _padding_path_roundtrip(manager_cls, config, indices, counts), (hidden, probs)
+    )
+    assert out.keys() == ref_out.keys() and grads.keys() == ref_grads.keys()
+    for name in ref_out:
+        assert bytes_equal(out[name], ref_out[name]), f"{what}: {name} differs"
+    for name in ref_grads:
+        assert bytes_equal(grads[name], ref_grads[name]), f"{what}: grad({name}) differs"
+
+    if not misaligned:
+        manager = _deepep_manager(manager_cls, config, indices, probs.detach(), counts)
+        assert _returns_before_queued_gpu_work_ends(
+            lambda: manager.get_permuted_hidden_states_by_experts(hidden.detach())
+        ), f"{what}: waited for the GPU"
+        # Control: the unfused conversion waits for the GPU, and the check sees it.
+        assert not _returns_before_queued_gpu_work_ends(
+            lambda: manager._indices_to_multihot(indices, probs.detach())
+        )
 
 
 # --- routing --------------------------------------------------------------------------------

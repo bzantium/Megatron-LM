@@ -179,7 +179,6 @@ class IndicesToMultihot(torch.autograd.Function):
     This class implements a custom forward and backward propagation
     operation for efficiently converting indices to multihot
     representation.
-    It is an experimental feature and may change in future versions.
     """
 
     @staticmethod
@@ -216,8 +215,9 @@ class IndicesToMultihot(torch.autograd.Function):
         num_of_local_experts_next_power_of_2 = 2 ** int(math.ceil(math.log2(num_of_local_experts)))
         grid = (num_of_tokens,)
         _indices_to_multihot_kernel[grid](
-            indices,
-            probs_indices,
+            # The kernel addresses a row's routes at row * topk, whatever the strides.
+            indices.contiguous(),
+            probs_indices.contiguous(),
             multihot_indices,
             probs_in_multihot,
             position_map,
@@ -280,8 +280,7 @@ class IndicesToMultihot(torch.autograd.Function):
 
 
 def fused_indices_to_multihot(indices, probs_indices, num_of_local_experts):
-    """Convert moe topk indices to multihot representation.
-
-    This function is an experimental feature and may change in future versions.
-    """
+    """Convert moe topk indices to multihot representation. Requires Triton."""
+    if not HAVE_TRITON:
+        raise ImportError("fused_indices_to_multihot requires Triton.")
     return IndicesToMultihot.apply(indices, probs_indices, num_of_local_experts)

@@ -421,7 +421,10 @@ def permute(
     expert capacity. This function exploits this feature to use ops that support cuda graph.
 
     If the fused permute and pad kernel is available, it will pad the tokens to the align_size
-    and return the padded permuted tokens, pad_offsets and padded tokens per expert.
+    and return the padded permuted tokens, pad_offsets and padded tokens per expert, on the
+    device. When tokens_per_expert is on the host and every count is already a multiple of
+    align_size, nothing needs padding: the unpadded fused permutation is used instead, pad_offsets
+    is None and tokens_per_expert is returned as given, on the host.
 
     Args:
         tokens (torch.Tensor): The input token tensor, [num_tokens, hidden].
@@ -477,14 +480,21 @@ def permute(
             and tokens_per_expert is not None
             and align_size > 0
         ):
-            return fused_permute_and_pad_with_probs(
-                tokens, probs, routing_map, tokens_per_expert, align_size
-            )
-        else:
-            output, permuted_probs, row_id_map = fused_permute_with_probs(
-                tokens, probs, routing_map, num_out_tokens=num_out_tokens
-            )
-            return output, permuted_probs, row_id_map, None, tokens_per_expert
+            # The padding path copies tokens_per_expert to the device and waits for the GPU to
+            # size its output. Counts on the host that are already aligned, as router padding
+            # makes them, need no padding, so they skip that wait; the output is still sized
+            # from them.
+            if tokens_per_expert.device.type != "cpu" or not bool(
+                (tokens_per_expert % align_size == 0).all()
+            ):
+                return fused_permute_and_pad_with_probs(
+                    tokens, probs, routing_map, tokens_per_expert, align_size
+                )
+            num_out_tokens = int(tokens_per_expert.sum())
+        output, permuted_probs, row_id_map = fused_permute_with_probs(
+            tokens, probs, routing_map, num_out_tokens=num_out_tokens
+        )
+        return output, permuted_probs, row_id_map, None, tokens_per_expert
 
     num_tokens, hidden = tokens.shape
     num_experts = routing_map.shape[1]
